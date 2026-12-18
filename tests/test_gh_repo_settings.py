@@ -128,6 +128,10 @@ if args[0] == "api":
         elif method == "PATCH":
             if state.get("patch_repo_error"):
                 fail(state["patch_repo_error"])
+            if state.get("stale_get_after_patch_repo"):
+                updated = dict(state["repo"])
+                updated.update(body)
+                respond(updated)
             if not state.get("sticky_repo"):
                 state["repo"].update(body)
                 save()
@@ -548,7 +552,7 @@ class CliAndConfigTests(unittest.TestCase):
             )
             res = run_ext(["--version"], repo_dir, env)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("0.1.0", res.stdout)
+            self.assertIn("0.1.1", res.stdout)
 
     def test_unknown_flag_exits_two(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1011,6 +1015,31 @@ class CheckAndApplyTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("set     CodeQL default setup", res.stdout)
             self.assertIn("set     Immutable releases", res.stdout)
+
+    def test_apply_pr_settings_succeeds_despite_stale_read_replica(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = healthy_public_project_state()
+            state["repo"]["allow_auto_merge"] = False
+            state["repo"]["delete_branch_on_merge"] = False
+            state["stale_get_after_patch_repo"] = True
+            repo_dir, _, _, env = make_repo(
+                Path(d), state, default_project_config()
+            )
+            res = run_ext(["--apply"], repo_dir, env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("set     Pull request settings", res.stdout)
+
+    def test_apply_pr_settings_fails_when_patch_response_stays_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = healthy_public_project_state()
+            state["repo"]["allow_auto_merge"] = False
+            state["sticky_repo"] = True
+            repo_dir, _, _, env = make_repo(
+                Path(d), state, default_project_config()
+            )
+            res = run_ext(["--apply"], repo_dir, env)
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("FAILED  Pull request settings", res.stdout)
 
     def test_run_item_reports_failed_on_fix_error_and_sticky_setting(self):
         with tempfile.TemporaryDirectory() as d:

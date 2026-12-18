@@ -24,7 +24,7 @@
 # agent session.
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 usage() {
   awk 'NR > 3 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
@@ -259,9 +259,11 @@ detail=""
 report() { printf '%-8s%s\n' "$1" "$2"; }
 fail() { report "$1" "$2"; status=1; }
 
-# run_item <label> <check> <fix> [async|force]
+# run_item <label> <check> <fix> [async|force|verified]
 # Check return codes: 0 ok, 1 drift, 2 unread, 4 n/a.
 # Fix return codes: 0 set, 3 needs input, 4 n/a, other failed.
+# `verified` skips the post-fix check because the fix verified the API's
+# response directly (avoiding false failures from read-replica lag).
 # Checks and fixes run on the left of `||`, so errexit is off inside them.
 run_item() {
   local label=$1 check=$2 fix=$3 opt=${4:-} rc=0
@@ -285,6 +287,10 @@ run_item() {
   esac
   if [ "$opt" = async ]; then
     report set "$label (GitHub applies it in the background; --check confirms)"
+    return
+  fi
+  if [ "$opt" = verified ]; then
+    report set "$label"
     return
   fi
   detail=""; rc=0
@@ -326,19 +332,26 @@ check_issues() {
 fix_issues() { gh_set api -X PATCH "repos/$repo" -F has_issues=true; }
 
 # --- Pull request settings ---------------------------------------------------
-check_pr_settings() {
-  local raw diff
-  raw=$(gh api "repos/$repo" 2>&1) || { detail=$raw; return 2; }
-  diff=$(printf '%s' "$raw" | jq -r --argjson want "$pull_requests_json" '
+pr_settings_diff() {
+  jq -r --argjson want "$pull_requests_json" '
     . as $have |
     [ $want | to_entries[] | select($have[.key] != .value) | "\(.key)=\($have[.key]) (want \(.value))" ] |
     join(", ")
-  ' 2>&1) || { detail=$diff; return 2; }
+  '
+}
+check_pr_settings() {
+  local raw diff
+  raw=$(gh api "repos/$repo" 2>&1) || { detail=$raw; return 2; }
+  diff=$(printf '%s' "$raw" | pr_settings_diff 2>&1) || { detail=$diff; return 2; }
   [ -z "$diff" ] && return 0
   detail="$diff"; return 1
 }
 fix_pr_settings() {
-  gh_set api -X PATCH "repos/$repo" --input - <<<"$pull_requests_json"
+  local raw diff
+  raw=$(gh api -X PATCH "repos/$repo" --input - <<<"$pull_requests_json" 2>&1) || { detail=$raw; return 1; }
+  diff=$(printf '%s' "$raw" | pr_settings_diff 2>&1) || { detail=$diff; return 1; }
+  [ -z "$diff" ] && return 0
+  detail="still off after the change ($diff)"; return 1
 }
 
 # --- Secret scanning and push protection -------------------------------------
@@ -675,7 +688,7 @@ fix_app_secrets() {
 
 echo "$repo, $(printf '%s' "$visibility" | tr '[:upper:]' '[:lower:]') ($mode)"
 run_item "Issues on" check_issues fix_issues
-run_item "Pull request settings" check_pr_settings fix_pr_settings
+run_item "Pull request settings" check_pr_settings fix_pr_settings verified
 run_item "Secret scanning and push protection" check_secret_scanning fix_secret_scanning
 run_item "Private vulnerability reporting" check_private_reporting fix_private_reporting
 run_item "Dependabot alerts" check_alerts fix_alerts
