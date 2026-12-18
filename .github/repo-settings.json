@@ -1,0 +1,19 @@
+{
+  "required_checks": {
+    "main": [
+      "ShellCheck",
+      "Test on ubuntu-latest",
+      "Test on macos-latest"
+    ]
+  },
+  "pull_requests": {
+    "allow_auto_merge": true,
+    "delete_branch_on_merge": true
+  },
+  "branch_protection": {
+    "required_linear_history": false
+  },
+  "app_secrets": {
+    "store": "none"
+  }
+}

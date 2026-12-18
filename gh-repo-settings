@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+# The check and fix functions are called through run_item's arguments.
+# shellcheck disable=SC2329
+# Check, and with --apply set, the GitHub repository settings declared in
+# .github/repo-settings.json: the ones no file in the tree can carry. Run from
+# anywhere in the checkout; the repo is the one `gh repo view` names.
+#
+#   gh repo-settings                          # report, change nothing
+#   gh repo-settings --apply                  # set whatever is off
+#   gh repo-settings --apply \
+#       --app-client-id <id> --app-key <app>.private-key.pem
+#                                             # also write the merge App's secrets
+#   gh repo-settings --config <path>          # use an alternate config file
+#   gh repo-settings --version                # print version and exit
+#
+# One line per setting: `ok`, `set` (changed by this run), `DRIFT` (off, and
+# --check or no input to fix it), `FAILED` (--apply tried and it did not take),
+# `UNREAD` (gh could not read it), `n/a` (GitHub does not offer it on this
+# repo's plan), or `manual` (no API this extension can use; do it on
+# github.com). Exit 0 when nothing is DRIFT, FAILED, or UNREAD, 1 otherwise,
+# 2 on a usage or config error.
+#
+# Run from a plain terminal. Admin changes should not be made from a sandboxed
+# agent session.
+set -euo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  awk 'NR > 3 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+  exit "${1:-2}"
+}
+
+validate_repo_path() {
+  local label=$1 path=$2 parent_phys
+  if [ -z "$path" ]; then
+    echo "invalid $label: path must not be empty" >&2; exit 2
+  fi
+  case $path in
+    /* | -* | .. | ../* | */.. | */../*)
+      echo "invalid $label \"$path\": must be a relative path inside the repository" >&2
+      exit 2 ;;
+  esac
+  if [ -L "./$path" ]; then
+    echo "invalid $label \"$path\": symlinks are not allowed" >&2
+    exit 2
+  fi
+  if [ -e "./$path" ]; then
+    parent_phys=$(cd -P -- "$(dirname -- "./$path")" && pwd -P)
+    case $parent_phys in
+      "$repo_root" | "$repo_root"/*) ;;
+      *)
+        echo "invalid $label \"$path\": resolves outside the repository" >&2
+        exit 2 ;;
+    esac
+  fi
+}
+
+validate_api_segment() {
+  local label=$1 val=$2
+  if [ -z "$val" ]; then
+    echo "invalid $label: must not be empty" >&2; exit 2
+  fi
+  case $val in
+    . | .. | ../* | */.. | */../* | *\?* | *\#* | *\&*)
+      echo "invalid $label \"$val\"" >&2; exit 2 ;;
+  esac
+  if [[ $val == *[[:cntrl:]]* ]]; then
+    echo "invalid $label \"$val\": contains control characters" >&2; exit 2
+  fi
+}
+
+uri_encode() {
+  jq -rn --arg s "$1" '$s | @uri'
+}
+
+mode=check
+app_client_id=""
+app_key=""
+config_arg=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) mode=check ;;
+    --apply) mode=apply ;;
+    --config) [ $# -ge 2 ] || usage; config_arg=$2; shift ;;
+    --app-client-id) [ $# -ge 2 ] || usage; app_client_id=$2; shift ;;
+    --app-key) [ $# -ge 2 ] || usage; app_key=$2; shift ;;
+    --version) echo "gh-repo-settings $VERSION"; exit 0 ;;
+    -h | --help) usage 0 ;;
+    *) echo "unknown argument: $1" >&2; usage ;;
+  esac
+  shift
+done
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "jq is required on PATH" >&2
+  exit 2
+fi
+
+if [ "${app_client_id:+x}" != "${app_key:+x}" ]; then
+  echo "--app-client-id and --app-key go together" >&2
+  exit 2
+fi
+if [ -n "$app_key" ]; then
+  if [ ! -r "$app_key" ]; then echo "cannot read $app_key" >&2; exit 2; fi
+  if [ "$mode" != apply ]; then
+    echo "--app-client-id and --app-key set secrets, so they need --apply" >&2
+    exit 2
+  fi
+  # Resolve before cd so a path relative to the caller still reads.
+  app_key="$(cd -- "$(dirname -- "$app_key")" && pwd)/$(basename -- "$app_key")"
+fi
+if [ -n "$config_arg" ]; then
+  if [ ! -r "$config_arg" ]; then echo "cannot read config: $config_arg" >&2; exit 2; fi
+  config_path="$(cd -- "$(dirname -- "$config_arg")" && pwd)/$(basename -- "$config_arg")"
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+repo_root=$(pwd -P)
+
+if [ -z "$config_arg" ]; then
+  config_path=".github/repo-settings.json"
+  if [ ! -r "$config_path" ]; then
+    echo "cannot read config: $config_path" >&2
+    exit 2
+  fi
+fi
+
+if ! jq -e 'type == "object"' "$config_path" >/dev/null 2>&1; then
+  echo "invalid JSON config: $config_path" >&2
+  exit 2
+fi
+
+secrets_store=$(jq -r '.app_secrets.store // "dependabot"' "$config_path")
+case $secrets_store in
+  dependabot | actions | none) ;;
+  *) echo "invalid app_secrets.store \"$secrets_store\" (expected dependabot, actions, or none)" >&2; exit 2 ;;
+esac
+
+pull_requests_json=$(jq -c '
+  if has("pull_requests") then .pull_requests
+  else {"allow_auto_merge": true, "delete_branch_on_merge": true}
+  end
+' "$config_path")
+if ! printf '%s' "$pull_requests_json" | jq -e '
+  type == "object" and length > 0 and
+  (keys - ["allow_auto_merge","allow_merge_commit","allow_squash_merge","allow_rebase_merge","delete_branch_on_merge"] | length == 0) and
+  (to_entries | all(.value | type == "boolean"))
+' >/dev/null 2>&1; then
+  echo "invalid pull_requests in $config_path" >&2
+  exit 2
+fi
+
+branch=$(jq -r '.branch_protection.branch // "main"' "$config_path")
+validate_api_segment "branch_protection.branch" "$branch"
+branch_enc=$(uri_encode "$branch")
+
+linear_history=$(jq -r 'if .branch_protection.required_linear_history == true then "true" else "false" end' "$config_path")
+release_workflow=$(jq -r '.release.workflow // ".github/workflows/release.yml"' "$config_path")
+validate_repo_path "release.workflow" "$release_workflow"
+
+release_enabled_cfg=$(jq -r 'if (.release // {} | has("enabled")) then (.release.enabled | tostring) else "auto" end' "$config_path")
+ruleset_name=$(jq -r '.release.ruleset_name // "release tags"' "$config_path")
+env_name=$(jq -r '.release.environment // "release"' "$config_path")
+validate_api_segment "release.environment" "$env_name"
+env_enc=$(uri_encode "$env_name")
+
+while IFS= read -r if_dir; do
+  [ -n "$if_dir" ] || continue
+  validate_repo_path "required_checks.conditional[].if_dir" "$if_dir"
+done < <(jq -r '[.required_checks.conditional[]?.if_dir] | unique[]' "$config_path")
+
+while IFS= read -r wf; do
+  [ -n "$wf" ] || continue
+  validate_repo_path "required_checks.pr_only[].workflow" "$wf"
+done < <(jq -r '[.required_checks.pr_only[]?.workflow] | unique[]' "$config_path")
+
+case $release_enabled_cfg in
+  true) release_enabled=true ;;
+  false) release_enabled=false ;;
+  auto)
+    if [ -f "./$release_workflow" ]; then release_enabled=true; else release_enabled=false; fi
+    ;;
+  *) echo "invalid release.enabled \"$release_enabled_cfg\" in $config_path" >&2; exit 2 ;;
+esac
+
+if ! view=$(gh repo view --json nameWithOwner,visibility --jq '"\(.nameWithOwner) \(.visibility)"' 2>&1); then
+  echo "gh cannot read this repo: $view" >&2
+  exit 1
+fi
+repo=${view% *}
+visibility=${view#* }
+
+main_checks() {
+  local if_dir
+  jq -r '.required_checks.main[]?' "$config_path"
+  while IFS= read -r if_dir; do
+    [ -n "$if_dir" ] || continue
+    if [ -d "./$if_dir" ]; then
+      jq -r --arg d "$if_dir" '.required_checks.conditional[]? | select(.if_dir == $d) | .checks[]?' "$config_path"
+    fi
+  done < <(jq -r '[.required_checks.conditional[]?.if_dir] | unique[]' "$config_path")
+}
+
+pr_only_checks() {
+  local wf
+  while IFS= read -r wf; do
+    [ -n "$wf" ] || continue
+    if [ -f "./$wf" ]; then
+      jq -r --arg w "$wf" '.required_checks.pr_only[]? | select(.workflow == $w) | .checks[]?' "$config_path"
+    fi
+  done < <(jq -r '[.required_checks.pr_only[]?.workflow] | unique[]' "$config_path")
+}
+
+required_checks() {
+  main_checks
+  pr_only_checks
+}
+
+# Every tag pattern release_workflow triggers on, for the ruleset and the
+# release environment. Blank and comment lines inside the list are skipped and
+# a trailing comment is cut. A flow list or non-standard indentation yields no
+# patterns, which read_tag_patterns reports as unreadable.
+tag_patterns() {
+  awk '
+    /^on:/ { on = 1; next }
+    on && /^[^ #]/ { exit }
+    on && /^    tags:/ { tags = 1; next }
+    tags && /^[[:space:]]*(#|$)/ { next }
+    tags && /^      - / {
+      sub(/^      - /, ""); sub(/[[:space:]]+#.*$/, ""); gsub(/["'"'"']/, "")
+      sub(/[[:space:]]+$/, ""); print; next
+    }
+    tags { exit }
+  ' "./$release_workflow"
+}
+
+# `+`, `?`, and a leading `!` mean something else to a workflow than to
+# GitHub's fnmatch, so a pattern with them is left to set by hand.
+read_tag_patterns() {
+  local odd
+  if [ ! -r "./$release_workflow" ]; then
+    detail="cannot read $release_workflow"; return 2
+  fi
+  patterns=$(tag_patterns)
+  if [ -z "$patterns" ]; then
+    detail="no tag patterns found under on.push.tags in $release_workflow"; return 2
+  fi
+  odd=$(printf '%s\n' "$patterns" | grep -E '[+?]|^!' | paste -sd, -) || :
+  if [ -n "$odd" ]; then
+    detail="$release_workflow tag patterns GitHub would match differently here: $odd; set this by hand"
+    return 2
+  fi
+}
+
+status=0
+detail=""
+
+report() { printf '%-8s%s\n' "$1" "$2"; }
+fail() { report "$1" "$2"; status=1; }
+
+# run_item <label> <check> <fix> [async|force]
+# Check return codes: 0 ok, 1 drift, 2 unread, 4 n/a.
+# Fix return codes: 0 set, 3 needs input, 4 n/a, other failed.
+# Checks and fixes run on the left of `||`, so errexit is off inside them.
+run_item() {
+  local label=$1 check=$2 fix=$3 opt=${4:-} rc=0
+  detail=""
+  $check || rc=$?
+  case $rc in
+    0) if [ "$mode" != apply ] || [ "$opt" != force ]; then report ok "$label"; return; fi ;;
+    2) fail UNREAD "$label: $detail"; return ;;
+    4) report n/a "$label: $detail"; return ;;
+  esac
+  if [ "$mode" != apply ] || [ -z "$fix" ]; then
+    fail DRIFT "$label${detail:+: $detail}"; return
+  fi
+  detail=""; rc=0
+  $fix || rc=$?
+  case $rc in
+    0) ;;
+    3) fail DRIFT "$label: $detail"; return ;;
+    4) report n/a "$label: $detail"; return ;;
+    *) fail FAILED "$label: $detail"; return ;;
+  esac
+  if [ "$opt" = async ]; then
+    report set "$label (GitHub applies it in the background; --check confirms)"
+    return
+  fi
+  detail=""; rc=0
+  $check || rc=$?
+  if [ $rc -eq 0 ]; then
+    report set "$label"
+  else
+    fail FAILED "$label: still off after the change${detail:+ ($detail)}"
+  fi
+}
+
+gh_set() { detail=$(gh "$@" 2>&1 >/dev/null); }
+
+not_offered() {
+  case $1 in
+    *"Upgrade to GitHub Pro"* | *"make this repository public"* | \
+      *"Code scanning is not enabled"* | *"Advanced Security must be enabled"*)
+      detail="this repo's plan does not offer it"; return 0 ;;
+  esac
+  return 1
+}
+
+missing_from() {
+  local have=$1 name missing=""
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$have" | grep -qxF -e "$name" || missing="$missing${missing:+, }$name"
+  done
+  printf '%s' "$missing"
+}
+
+# --- Issues ------------------------------------------------------------------
+check_issues() {
+  local out
+  out=$(gh api "repos/$repo" --jq .has_issues 2>&1) || { detail=$out; return 2; }
+  [ "$out" = true ] && return 0
+  detail="Issues are off"; return 1
+}
+fix_issues() { gh_set api -X PATCH "repos/$repo" -F has_issues=true; }
+
+# --- Pull request settings ---------------------------------------------------
+check_pr_settings() {
+  local raw diff
+  raw=$(gh api "repos/$repo" 2>&1) || { detail=$raw; return 2; }
+  diff=$(printf '%s' "$raw" | jq -r --argjson want "$pull_requests_json" '
+    . as $have |
+    [ $want | to_entries[] | select($have[.key] != .value) | "\(.key)=\($have[.key]) (want \(.value))" ] |
+    join(", ")
+  ' 2>&1) || { detail=$diff; return 2; }
+  [ -z "$diff" ] && return 0
+  detail="$diff"; return 1
+}
+fix_pr_settings() {
+  gh_set api -X PATCH "repos/$repo" --input - <<<"$pull_requests_json"
+}
+
+# --- Secret scanning and push protection -------------------------------------
+check_secret_scanning() {
+  local out
+  out=$(gh api "repos/$repo" --jq '"\(.security_and_analysis.secret_scanning.status) \(.security_and_analysis.secret_scanning_push_protection.status)"' 2>&1) || { detail=$out; return 2; }
+  [ "$out" = "enabled enabled" ] && return 0
+  if [ "$out" = "null null" ]; then
+    if [ "$visibility" = PRIVATE ]; then
+      detail="a private repo needs GitHub Secret Protection for it"; return 4
+    fi
+    detail="security_and_analysis is not readable (needs admin on the repo)"; return 2
+  fi
+  detail="secret scanning and push protection are $out"; return 1
+}
+fix_secret_scanning() {
+  gh_set api -X PATCH "repos/$repo" --input - <<'JSON'
+{"security_and_analysis": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "enabled"}}}
+JSON
+}
+
+# --- Private vulnerability reporting (public repos only) ---------------------
+check_private_reporting() {
+  local out
+  if [ "$visibility" != PUBLIC ]; then
+    detail="GitHub offers it on public repos only"; return 4
+  fi
+  out=$(gh api "repos/$repo/private-vulnerability-reporting" --jq .enabled 2>&1) || { detail=$out; return 2; }
+  [ "$out" = true ] && return 0
+  detail="off"; return 1
+}
+fix_private_reporting() { gh_set api -X PUT "repos/$repo/private-vulnerability-reporting"; }
+
+# --- Dependabot alerts -------------------------------------------------------
+check_alerts() {
+  local out
+  if out=$(gh api "repos/$repo/vulnerability-alerts" 2>&1); then return 0; fi
+  case $out in
+    *"Vulnerability alerts are disabled"*) detail="off"; return 1 ;;
+    *) detail=$out; return 2 ;;
+  esac
+}
+fix_alerts() { gh_set api -X PUT "repos/$repo/vulnerability-alerts"; }
+
+# --- Dependabot security updates ---------------------------------------------
+check_security_updates() {
+  local out rc=0
+  if ! out=$(gh api "repos/$repo/automated-security-fixes" --jq .enabled 2>&1); then
+    check_alerts || rc=$?
+    if [ "$rc" -eq 1 ]; then detail="off (Dependabot alerts are off)"; return 1; fi
+    detail=$out; return 2
+  fi
+  [ "$out" = true ] && return 0
+  detail="off"; return 1
+}
+fix_security_updates() { gh_set api -X PUT "repos/$repo/automated-security-fixes"; }
+
+# --- Code scanning: CodeQL default setup -------------------------------------
+check_codeql() {
+  local out
+  if ! out=$(gh api "repos/$repo/code-scanning/default-setup" --jq .state 2>&1); then
+    not_offered "$out" && return 4
+    detail=$out; return 2
+  fi
+  [ "$out" = configured ] && return 0
+  detail="default setup is $out"; return 1
+}
+fix_codeql() { gh_set api -X PATCH "repos/$repo/code-scanning/default-setup" -f state=configured; }
+
+# --- Release-tag ruleset -----------------------------------------------------
+ruleset_id() {
+  local raw
+  raw=$(gh api "repos/$repo/rulesets?includes_parents=false" 2>&1) || { printf '%s' "$raw"; return 1; }
+  printf '%s' "$raw" | jq -r --arg name "$ruleset_name" '[.[] | select(.name == $name) | .id] | first // empty'
+}
+ruleset_want() {
+  local includes
+  includes=$(printf '%s\n' "$1" | sed 's|^|refs/tags/|' | LC_ALL=C sort -u | paste -sd, -)
+  echo "tag active $includes  creation,deletion,update RepositoryRole:5:always"
+}
+check_ruleset() {
+  local id have want patterns
+  read_tag_patterns || return 2
+  want=$(ruleset_want "$patterns")
+  if ! id=$(ruleset_id 2>&1); then
+    not_offered "$id" && return 4
+    detail=$id; return 2
+  fi
+  if [ -z "$id" ]; then detail="no ruleset named \"$ruleset_name\""; return 1; fi
+  if ! have=$(gh api "repos/$repo/rulesets/$id" --jq '[.target, .enforcement,
+      ((.conditions.ref_name.include // []) | sort | join(",")),
+      ((.conditions.ref_name.exclude // []) | sort | join(",")),
+      ([(.rules // [])[].type] | sort | join(",")),
+      ([(.bypass_actors // [])[] | "\(.actor_type):\(.actor_id):\(.bypass_mode)"] | sort | join(","))]
+      | join(" ")' 2>&1); then
+    not_offered "$have" && return 4
+    detail=$have; return 2
+  fi
+  [ "$have" = "$want" ] && return 0
+  detail="have \"$have\", want \"$want\""; return 1
+}
+fix_ruleset() {
+  local id payload patterns method=POST path="repos/$repo/rulesets"
+  read_tag_patterns || return 1
+  if ! id=$(ruleset_id 2>&1); then
+    not_offered "$id" && return 4
+    detail=$id; return 1
+  fi
+  if [ -n "$id" ]; then method=PUT; path="$path/$id"; fi
+  payload=$(printf '%s\n' "$patterns" | jq -R -s --arg name "$ruleset_name" '{
+    name: $name,
+    target: "tag",
+    enforcement: "active",
+    conditions: {
+      ref_name: {
+        include: (split("\n") | map(select(length > 0) | "refs/tags/" + .) | unique),
+        exclude: []
+      }
+    },
+    rules: [{type: "creation"}, {type: "update"}, {type: "deletion"}],
+    bypass_actors: [{actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always"}]
+  }')
+  gh_set api -X "$method" "$path" --input - <<<"$payload" || {
+    not_offered "$detail" && return 4
+    return 1
+  }
+}
+
+# --- Release environment -----------------------------------------------------
+check_environment() {
+  local have policies want patterns env_api env_policies_api
+  env_api="repos/$repo/environments/$env_enc"
+  env_policies_api="$env_api/deployment-branch-policies"
+  read_tag_patterns || return 2
+  want="false true $(printf '%s\n' "$patterns" | sed 's|^|tag:|' | LC_ALL=C sort -u | paste -sd, -)"
+  if ! have=$(gh api "$env_api" --jq '.deployment_branch_policy
+      | "\(.protected_branches) \(.custom_branch_policies)"' 2>&1); then
+    not_offered "$have" && return 4
+    case $have in
+      *"Not Found"*) detail="no environment named \"$env_name\""; return 1 ;;
+      *) detail=$have; return 2 ;;
+    esac
+  fi
+  if [ "$have" = "false true" ]; then
+    if ! policies=$(gh api "$env_policies_api?per_page=100" \
+      --jq '[.branch_policies[] | "\(.type):\(.name)"] | sort | join(",")' 2>&1); then
+      not_offered "$policies" && return 4
+      detail=$policies; return 2
+    fi
+    have="$have $policies"
+  fi
+  [ "$have" = "$want" ] && return 0
+  detail="have \"$have\", want \"$want\""; return 1
+}
+fix_environment() {
+  local body ids id pattern patterns env_api env_policies_api
+  env_api="repos/$repo/environments/$env_enc"
+  env_policies_api="$env_api/deployment-branch-policies"
+  read_tag_patterns || return 1
+  # shellcheck disable=SC2016  # $r is jq's
+  body=$(gh api "$env_api" --jq '(.protection_rules // []) as $r
+      | if .deployment_branch_policy.protected_branches == false
+           and .deployment_branch_policy.custom_branch_policies == true then empty
+        else {
+          wait_timer: ([$r[] | select(.type == "wait_timer") | .wait_timer] | first // 0),
+          prevent_self_review: ([$r[] | select(.type == "required_reviewers") | .prevent_self_review] | first // false),
+          reviewers: [$r[] | select(.type == "required_reviewers") | .reviewers[] | {type, id: .reviewer.id}],
+          can_admins_bypass: (.can_admins_bypass != false),
+          deployment_branch_policy: {protected_branches: false, custom_branch_policies: true}
+        } end' 2>&1) || {
+    not_offered "$body" && return 4
+    case $body in
+      *"Not Found"*) body='{"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}' ;;
+      *) detail=$body; return 1 ;;
+    esac
+  }
+  if [ -n "$body" ]; then
+    gh_set api -X PUT "$env_api" --input - <<<"$body" || {
+      not_offered "$detail" && return 4
+      return 1
+    }
+  fi
+  if ! ids=$(gh api "$env_policies_api?per_page=100" --jq '.branch_policies[].id' 2>&1); then
+    not_offered "$ids" && return 4
+    detail=$ids; return 1
+  fi
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    gh_set api -X DELETE "$env_policies_api/$id" </dev/null || return 1
+  done <<<"$ids"
+  while IFS= read -r pattern; do
+    gh_set api -X POST "$env_policies_api" -f name="$pattern" -f type=tag </dev/null || {
+      not_offered "$detail" && return 4
+      return 1
+    }
+  done <<<"$patterns"
+}
+
+# --- Immutable releases ------------------------------------------------------
+check_immutable_releases() {
+  local out
+  out=$(gh api "repos/$repo/immutable-releases" --jq .enabled 2>&1) || { detail=$out; return 2; }
+  [ "$out" = true ] && return 0
+  detail="off"; return 1
+}
+fix_immutable_releases() { gh_set api -X PUT "repos/$repo/immutable-releases"; }
+
+# --- Every required check has something that reports it ----------------------
+workflow_job_names() {
+  awk '
+    /^    name:[[:space:]]+/ {
+      sub(/^    name:[[:space:]]+/, "")
+      sub(/[[:space:]]+#.*$/, "")
+      sub(/[[:space:]]+$/, "")
+      if ((substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") ||
+          (substr($0, 1, 1) == "'"'"'" && substr($0, length($0), 1) == "'"'"'")) {
+        $0 = substr($0, 2, length($0) - 2)
+      }
+      print
+    }
+  ' "./$1"
+}
+check_reported() {
+  local ci_sha ci_names missing wf wf_jobs
+  ci_sha=$(gh api "repos/$repo/actions/runs?branch=$branch_enc&event=push&per_page=1" \
+    --jq '.workflow_runs[0].head_sha // empty' 2>&1) || { detail=$ci_sha; return 2; }
+  if [ -z "$ci_sha" ]; then
+    detail="no push to $branch has run CI (none yet, or Actions is off); push $branch without [skip ci], or wait for runs to start"
+    return 1
+  fi
+  ci_names=$(gh api "repos/$repo/commits/$ci_sha/check-runs?per_page=100" \
+    --jq '.check_runs[].name' 2>&1) || { detail=$ci_names; return 2; }
+  missing=$(main_checks | missing_from "$ci_names")
+  if [ -n "$missing" ]; then
+    detail="never reported on ${ci_sha:0:7}, the newest commit a push to $branch ran CI on: $missing; wait and rerun, or update $config_path"
+    return 1
+  fi
+  while IFS= read -r wf; do
+    [ -n "$wf" ] || continue
+    [ -f "./$wf" ] || continue
+    wf_jobs=$(workflow_job_names "$wf")
+    missing=$(jq -r --arg w "$wf" '.required_checks.pr_only[]? | select(.workflow == $w) | .checks[]?' "$config_path" | missing_from "$wf_jobs")
+    if [ -n "$missing" ]; then
+      detail="no job in $wf is named: $missing; update $config_path"
+      return 1
+    fi
+  done < <(jq -r '[.required_checks.pr_only[]?.workflow] | unique[]' "$config_path")
+  return 0
+}
+
+# --- Branch protection -------------------------------------------------------
+protection_want() {
+  echo "$(required_checks | LC_ALL=C sort -u | paste -sd'|' -) false false false false true $linear_history false"
+}
+check_protection() {
+  local have want
+  want=$(protection_want)
+  if ! have=$(gh api "repos/$repo/branches/$branch_enc/protection" --jq '[
+      ((.required_status_checks.checks // []) | map(.context) | sort | join("|")),
+      .required_status_checks.strict,
+      .enforce_admins.enabled,
+      .allow_force_pushes.enabled,
+      .allow_deletions.enabled,
+      .required_conversation_resolution.enabled,
+      .required_linear_history.enabled,
+      (.required_pull_request_reviews != null)
+    ] | map(tostring) | join(" ")' 2>&1); then
+    not_offered "$have" && return 4
+    case $have in
+      *"Branch not protected"*)
+        if [ "$visibility" = PRIVATE ] && [ "$mode" != apply ]; then
+          detail="$branch is not protected, which a private repo on a free plan cannot be; --apply tries it and says which"
+          return 4
+        fi
+        detail="$branch is not protected"; return 1 ;;
+      *) detail=$have; return 2 ;;
+    esac
+  fi
+  [ "$have" = "$want" ] && return 0
+  detail="have \"$have\", want \"$want\""; return 1
+}
+fix_protection() {
+  local payload rc=0
+  check_reported || rc=$?
+  case $rc in
+    0) ;;
+    1) detail="waits on every required check to have something that reports it (the line above)"; return 3 ;;
+    *) return 1 ;;
+  esac
+  payload=$(required_checks | jq -R -s --argjson linear "$linear_history" '{
+    required_status_checks: {
+      strict: false,
+      checks: (split("\n") | map(select(length > 0)) | unique | map({context: .}))
+    },
+    enforce_admins: false,
+    required_pull_request_reviews: null,
+    restrictions: null,
+    required_linear_history: $linear,
+    allow_force_pushes: false,
+    allow_deletions: false,
+    required_conversation_resolution: true
+  }')
+  gh_set api -X PUT "repos/$repo/branches/$branch_enc/protection" --input - <<<"$payload" || {
+    not_offered "$detail" && return 4
+    return 1
+  }
+}
+
+# --- Merge App secrets -------------------------------------------------------
+check_app_secrets() {
+  local out missing
+  if [ "$secrets_store" = dependabot ]; then
+    out=$(gh secret list --app dependabot --json name --jq '.[].name' 2>&1) || { detail=$out; return 2; }
+  else
+    out=$(gh secret list --json name --jq '.[].name' 2>&1) || { detail=$out; return 2; }
+  fi
+  missing=$(printf '%s\n' AUTOMERGE_APP_CLIENT_ID AUTOMERGE_APP_PRIVATE_KEY | missing_from "$out")
+  [ -z "$missing" ] && return 0
+  detail="missing $secrets_store secrets: $missing"; return 1
+}
+fix_app_secrets() {
+  if [ -z "$app_client_id" ]; then
+    detail="missing; install the merge App on this repo, then pass --app-client-id and --app-key"
+    return 3
+  fi
+  if [ "$secrets_store" = dependabot ]; then
+    gh_set secret set AUTOMERGE_APP_CLIENT_ID --app dependabot --body "$app_client_id" || return 1
+    gh_set secret set AUTOMERGE_APP_PRIVATE_KEY --app dependabot <"$app_key"
+  else
+    gh_set secret set AUTOMERGE_APP_CLIENT_ID --body "$app_client_id" || return 1
+    gh_set secret set AUTOMERGE_APP_PRIVATE_KEY <"$app_key"
+  fi
+}
+
+echo "$repo, $(printf '%s' "$visibility" | tr '[:upper:]' '[:lower:]') ($mode)"
+run_item "Issues on" check_issues fix_issues
+run_item "Pull request settings" check_pr_settings fix_pr_settings
+run_item "Secret scanning and push protection" check_secret_scanning fix_secret_scanning
+run_item "Private vulnerability reporting" check_private_reporting fix_private_reporting
+run_item "Dependabot alerts" check_alerts fix_alerts
+run_item "Dependabot security updates" check_security_updates fix_security_updates
+run_item "CodeQL default setup" check_codeql fix_codeql async
+if [ "$release_enabled" = true ]; then
+  run_item "Ruleset \"$ruleset_name\" on $release_workflow's tags" check_ruleset fix_ruleset
+  run_item "Environment \"$env_name\" deploys only $release_workflow's tags" check_environment fix_environment
+  run_item "Immutable releases" check_immutable_releases fix_immutable_releases async
+fi
+run_item "Required checks: reported on $branch, or PR-only jobs" check_reported ""
+run_item "Branch protection on $branch" check_protection fix_protection
+if [ "$secrets_store" != none ]; then
+  run_item "Merge App secrets ($secrets_store)" check_app_secrets fix_app_secrets "${app_client_id:+force}"
+  report manual "Merge App installed on this repo: the App's page > Install App (gh's token cannot read installations)"
+fi
+report manual "Dependabot malware alerts: Settings > Security and quality > Advanced Security > Dependabot > Malware alerts"
+exit $status
