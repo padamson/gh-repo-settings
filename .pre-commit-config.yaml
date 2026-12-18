@@ -1,0 +1,15 @@
+repos:
+  - repo: local
+    hooks:
+      - id: shellcheck
+        name: ShellCheck
+        entry: shellcheck gh-repo-settings
+        language: system
+        pass_filenames: false
+        files: ^gh-repo-settings$
+      - id: unittest
+        name: Unit tests
+        entry: python3 -m unittest discover -s tests -v
+        language: system
+        pass_filenames: false
+        files: ^(gh-repo-settings|tests/.*\.py)$

@@ -2,7 +2,13 @@
 
 ## Local gates
 
-Run both before committing:
+Run via `prek` (or directly) before committing:
+
+```bash
+prek run --all-files
+```
+
+Which runs the same two checks as CI:
 
 ```bash
 shellcheck gh-repo-settings
